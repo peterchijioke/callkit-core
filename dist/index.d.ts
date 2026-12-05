@@ -407,7 +407,7 @@ declare class MeshTransport implements MediaTransport {
 
 /**
  * Driver interface for plugging any SFU SDK (mediasoup-client, LiveKit, Pion, Janus, etc.)
- * into `@callkit/core`'s `SfuTransport`.
+ * into `@peterchijioke/callkit-core`'s `SfuTransport`.
  */
 interface SfuDriver {
     readonly name: string;
