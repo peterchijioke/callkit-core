@@ -1,0 +1,51 @@
+{
+  "name": "@peterchijioke/callkit-core",
+  "version": "0.1.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/peterchijioke/callkit-core.git"
+  },
+  "homepage": "https://github.com/peterchijioke/callkit-core#readme",
+  "bugs": {
+    "url": "https://github.com/peterchijioke/callkit-core/issues"
+  },
+  "author": "Peter Chukwu",
+  "description": "Framework-agnostic, SFU-ready WebRTC audio and video call engine with transport-agnostic signaling and pluggable media transports.",
+  "main": "./dist/index.js",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run typecheck && npm run test && npm run build"
+  },
+  "keywords": [
+    "webrtc",
+    "video-call",
+    "audio-call",
+    "sfu",
+    "signaling",
+    "rtc",
+    "callkit"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "tsup": "^8.3.5",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}
