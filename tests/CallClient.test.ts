@@ -108,6 +108,24 @@ class MockSignalingAdapter implements SignalingAdapter {
   receive(message: SignalMessage): void {
     this.msgHandlers.forEach((h) => h(message));
   }
+
+  emitState(state: SignalingState): void {
+    this.state = state;
+    this.stateHandlers.forEach((h) => h(state));
+  }
+}
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+async function joinWith(
+  client: CallClient,
+  signaling: MockSignalingAdapter,
+  participants: { id: string; displayName?: string }[] = []
+): Promise<void> {
+  const joinPromise = client.join({ roomId: 'room-1', peerId: 'alice' });
+  await tick();
+  signaling.receive({ type: 'joined', roomId: 'room-1', peerId: 'alice', participants });
+  await joinPromise;
 }
 
 function createMockMediaAdapter(): MediaAdapter {
@@ -267,5 +285,253 @@ describe('CallClient', () => {
 
     await client.leave();
     expect(driver.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects join cleanly on joinTimeoutMs and stops captured media', async () => {
+    const signaling = new MockSignalingAdapter();
+    const mediaAdapter = createMockMediaAdapter();
+    const client = new CallClient({ signaling, mediaAdapter });
+    client.on('error', () => {});
+
+    await expect(
+      client.join({ roomId: 'timeout-room', peerId: 'alice', joinTimeoutMs: 25 })
+    ).rejects.toThrow(/Timed out waiting to join room/);
+
+    expect(client.state).toBe('failed');
+    expect(client.media.localStream).toBeNull();
+  });
+
+  it('processes signals in order so offers arriving with `joined` are not dropped', async () => {
+    const signaling = new MockSignalingAdapter();
+    const mediaAdapter = createMockMediaAdapter();
+    const client = new CallClient({ signaling, mediaAdapter });
+
+    const joinPromise = client.join({ roomId: 'room-1', peerId: 'alice' });
+    await tick();
+    signaling.receive({
+      type: 'joined',
+      roomId: 'room-1',
+      peerId: 'alice',
+      participants: [{ id: 'bob' }],
+    });
+    signaling.receive({
+      type: 'offer',
+      roomId: 'room-1',
+      from: 'bob',
+      to: 'alice',
+      sdp: { type: 'offer', sdp: 'v=0-remote' },
+    });
+    await joinPromise;
+    await tick();
+
+    expect(signaling.sent).toContainEqual(
+      expect.objectContaining({ type: 'answer', from: 'alice', to: 'bob' })
+    );
+    await client.leave();
+  });
+
+  it('does not deliver sfu-signals to the driver before it has finished connecting', async () => {
+    const signaling = new MockSignalingAdapter();
+    const order: string[] = [];
+    const driver: SfuDriver = {
+      name: 'slow-driver',
+      connect: vi.fn(async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        order.push('connected');
+      }),
+      handleSfuSignal: vi.fn(async (action: string) => {
+        order.push(`signal:${action}`);
+      }),
+      publishTrack: vi.fn(async () => {}),
+      unpublishTrack: vi.fn(async () => {}),
+      replaceTrack: vi.fn(async () => {}),
+      disconnect: vi.fn(async () => {}),
+    };
+    const client = new CallClient({
+      signaling,
+      mediaAdapter: createMockMediaAdapter(),
+      transport: new SfuTransport(driver),
+    });
+
+    const joinPromise = client.join({ roomId: 'room-1', peerId: 'alice' });
+    await tick();
+    signaling.receive({ type: 'joined', roomId: 'room-1', peerId: 'alice', participants: [] });
+    signaling.receive({
+      type: 'sfu-signal',
+      roomId: 'room-1',
+      from: 'server',
+      action: 'newConsumer',
+      payload: {},
+    });
+    await joinPromise;
+    await tick();
+
+    expect(order).toEqual(['connected', 'signal:newConsumer']);
+    await client.leave();
+  });
+
+  it('broadcasts the real local mute state right after joining', async () => {
+    const signaling = new MockSignalingAdapter();
+    const client = new CallClient({ signaling, mediaAdapter: createMockMediaAdapter() });
+
+    const joinPromise = client.join({
+      roomId: 'room-1',
+      peerId: 'alice',
+      media: { audio: true, video: false },
+    });
+    await tick();
+    signaling.receive({ type: 'joined', roomId: 'room-1', peerId: 'alice', participants: [] });
+    await joinPromise;
+
+    expect(signaling.sent.at(-1)).toMatchObject({
+      type: 'media-state',
+      audioEnabled: true,
+      videoEnabled: false,
+    });
+    await client.leave();
+  });
+
+  it('tears down transport on signaling drop and re-joins + reconciles participants on reconnect', async () => {
+    const signaling = new MockSignalingAdapter();
+    const mediaAdapter = createMockMediaAdapter();
+    const client = new CallClient({ signaling, mediaAdapter });
+    const left: string[] = [];
+    client.on('participantLeft', (id) => left.push(id));
+
+    await joinWith(client, signaling, [{ id: 'bob' }, { id: 'carol' }]);
+    const createPc = mediaAdapter.createPeerConnection as ReturnType<typeof vi.fn>;
+    const firstPcs = createPc.mock.results.map((r) => r.value as RTCPeerConnection);
+    expect(firstPcs).toHaveLength(2);
+
+    signaling.emitState('reconnecting');
+    expect(client.state).toBe('reconnecting');
+    await tick();
+    for (const pc of firstPcs) {
+      expect(pc.close).toHaveBeenCalled();
+    }
+
+    signaling.sent = [];
+    signaling.emitState('connected');
+    expect(signaling.sent[0]).toMatchObject({ type: 'join', roomId: 'room-1', peerId: 'alice' });
+
+    // Carol left while we were offline.
+    signaling.receive({
+      type: 'joined',
+      roomId: 'room-1',
+      peerId: 'alice',
+      participants: [{ id: 'bob', audioEnabled: false }],
+    });
+    await tick();
+
+    expect(client.state).toBe('connected');
+    expect(left).toEqual(['carol']);
+    expect(client.getRemoteParticipants().map((p) => p.id)).toEqual(['bob']);
+    expect(client.getParticipant('bob')?.audioEnabled).toBe(false);
+    // A fresh peer connection was created for bob.
+    expect(createPc).toHaveBeenCalledTimes(3);
+    await client.leave();
+  });
+
+  it('keeps retrying re-join while the server still holds the stale session', async () => {
+    const signaling = new MockSignalingAdapter();
+    const client = new CallClient({ signaling, mediaAdapter: createMockMediaAdapter() });
+    const errors: Error[] = [];
+    client.on('error', (e) => errors.push(e));
+
+    await joinWith(client, signaling);
+    signaling.emitState('reconnecting');
+    signaling.emitState('connected');
+    signaling.receive({ type: 'error', code: 'PEER_ID_IN_USE', message: 'in use' });
+    await tick();
+
+    expect(client.state).toBe('reconnecting');
+    expect(errors).toHaveLength(0);
+    await client.leave();
+  });
+
+  it('fails the call when re-join is rejected as unauthorized', async () => {
+    const signaling = new MockSignalingAdapter();
+    const client = new CallClient({ signaling, mediaAdapter: createMockMediaAdapter() });
+    client.on('error', () => {});
+
+    await joinWith(client, signaling);
+    signaling.emitState('reconnecting');
+    signaling.emitState('connected');
+    signaling.receive({ type: 'error', code: 'UNAUTHORIZED', message: 'token expired' });
+    await tick();
+    await tick();
+
+    expect(client.state).toBe('failed');
+    expect(client.media.localStream).toBeNull();
+  });
+
+  it('fails the call when signaling gives up reconnecting', async () => {
+    const signaling = new MockSignalingAdapter();
+    const client = new CallClient({ signaling, mediaAdapter: createMockMediaAdapter() });
+    const errors: Error[] = [];
+    client.on('error', (e) => errors.push(e));
+
+    await joinWith(client, signaling);
+    signaling.emitState('reconnecting');
+    signaling.emitState('disconnected');
+    await tick();
+
+    expect(client.state).toBe('failed');
+    expect(errors[0]?.message).toMatch(/could not be re-established/);
+  });
+
+  it('aborts a pending join on leave() without reporting a failure', async () => {
+    const signaling = new MockSignalingAdapter();
+    const client = new CallClient({ signaling, mediaAdapter: createMockMediaAdapter() });
+    const errors: Error[] = [];
+    const states: string[] = [];
+    client.on('error', (e) => errors.push(e));
+    client.on('stateChange', (s) => states.push(s));
+
+    const joinPromise = client.join({ roomId: 'room-1', peerId: 'alice' });
+    const assertion = expect(joinPromise).rejects.toThrow(/left before join completed/);
+    await tick();
+    await client.leave();
+    await assertion;
+
+    expect(client.state).toBe('disconnected');
+    expect(states).not.toContain('failed');
+    expect(errors).toHaveLength(0);
+    expect(client.media.localStream).toBeNull();
+  });
+
+  it('aborts a join whose media capture resolves after leave()', async () => {
+    const signaling = new MockSignalingAdapter();
+    const mediaAdapter = createMockMediaAdapter();
+    const client = new CallClient({ signaling, mediaAdapter });
+
+    const joinPromise = client.join({ roomId: 'room-1', peerId: 'alice' });
+    const assertion = expect(joinPromise).rejects.toThrow(/left before join completed/);
+    // leave() runs while getUserMedia is still pending
+    await client.leave();
+    await assertion;
+
+    expect(client.state).toBe('disconnected');
+    expect(client.media.localStream).toBeNull();
+    expect(signaling.sent.find((m) => m.type === 'join')).toBeUndefined();
+  });
+});
+
+describe('MeshTransport', () => {
+  it('restarts ICE automatically when a peer connection fails', async () => {
+    const signaling = new MockSignalingAdapter();
+    const mediaAdapter = createMockMediaAdapter();
+    const client = new CallClient({ signaling, mediaAdapter });
+    await joinWith(client, signaling, [{ id: 'bob' }]);
+
+    const pc = (mediaAdapter.createPeerConnection as ReturnType<typeof vi.fn>).mock.results[0]
+      .value as RTCPeerConnection & { restartIce: ReturnType<typeof vi.fn> };
+    pc.restartIce = vi.fn();
+    (pc as { connectionState: RTCPeerConnectionState }).connectionState = 'failed';
+    (pc.onconnectionstatechange as () => void)();
+
+    expect(pc.restartIce).toHaveBeenCalledTimes(1);
+    expect(client.getParticipant('bob')?.connectionState).toBe('failed');
+    await client.leave();
   });
 });

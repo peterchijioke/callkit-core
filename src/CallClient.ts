@@ -33,6 +33,18 @@ const DEFAULT_ICE_SERVERS: IceServerConfig[] = [
   { urls: 'stun:stun1.l.google.com:19302' },
 ];
 
+const DEFAULT_JOIN_TIMEOUT_MS = 15_000;
+/** Delay between re-join attempts while the server still holds our previous (stale) session. */
+const REJOIN_RETRY_DELAY_MS = 2_000;
+/** ~60s of retries: covers the default server heartbeat window for detecting the dead socket. */
+const MAX_REJOIN_RETRIES = 30;
+const FATAL_JOIN_ERROR_CODES = new Set(['UNAUTHORIZED', 'ROOM_FULL', 'INVALID_JOIN']);
+const ABORTED_ERROR_NAME = 'CallAbortedError';
+
+function toError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
+
 export class CallClient extends TypedEventEmitter<CallClientEvents> {
   readonly media: MediaController;
 
@@ -50,6 +62,17 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
   private unsubSignalState: (() => void) | null = null;
   private joinResolver: (() => void) | null = null;
   private joinRejecter: ((err: Error) => void) | null = null;
+  private joinTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastJoinOptions: JoinOptions | null = null;
+
+  /** Serializes inbound signal handling so async handlers never interleave (e.g. offers during `joined`). */
+  private signalQueue: Promise<void> = Promise.resolve();
+  /** Whether `transport.init()` has completed and the transport has not been torn down since. */
+  private transportActive = false;
+  private leaving = false;
+  private rejoinPending = false;
+  private rejoinRetries = 0;
+  private rejoinTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: CallClientOptions) {
     super();
@@ -93,18 +116,26 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
   }
 
   async join(options: JoinOptions): Promise<void> {
-    if (this._state === 'connecting' || this._state === 'connected') {
+    if (
+      this._state === 'connecting' ||
+      this._state === 'connected' ||
+      this._state === 'reconnecting'
+    ) {
       throw new Error('CallClient is already in a room. Call leave() before joining another.');
     }
 
     this._roomId = options.roomId;
     this._localPeerId = options.peerId;
+    this.lastJoinOptions = options;
     this.setState('connecting');
+
+    const joinTimeoutMs = options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
 
     try {
       if (options.media !== false) {
         const mediaOpts: MediaConstraintsOptions = options.media ?? { audio: true, video: true };
         await this.media.startLocalMedia(mediaOpts);
+        this.throwIfJoinAborted(options);
       }
 
       const localParticipant: Participant = {
@@ -122,24 +153,30 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
       this.participants.set(options.peerId, localParticipant);
 
       await this.signaling.connect();
+      this.throwIfJoinAborted(options);
 
       const joinedPromise = new Promise<void>((resolve, reject) => {
         this.joinResolver = resolve;
         this.joinRejecter = reject;
+        if (joinTimeoutMs > 0) {
+          this.joinTimer = setTimeout(() => {
+            this.joinTimer = null;
+            this.joinResolver = null;
+            this.joinRejecter = null;
+            reject(new Error(`Timed out waiting to join room "${options.roomId}" after ${joinTimeoutMs}ms.`));
+          }, joinTimeoutMs);
+        }
       });
 
-      this.signaling.send({
-        type: 'join',
-        roomId: options.roomId,
-        peerId: options.peerId,
-        displayName: options.displayName,
-        metadata: options.metadata,
-        token: options.token,
-      });
+      this.sendJoin(options);
 
       await joinedPromise;
     } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
+      const error = toError(err);
+      if (error.name === ABORTED_ERROR_NAME) {
+        // leave()/destroy() was called mid-join: it owns cleanup and the final state.
+        throw error;
+      }
       this.setState('failed');
       this.emit('error', error);
       await this.cleanupRoom();
@@ -147,18 +184,36 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
     }
   }
 
-  async leave(): Promise<void> {
-    if (this._roomId && this._localPeerId && this.signaling.state === 'connected') {
-      this.signaling.send({
-        type: 'leave',
-        roomId: this._roomId,
-        peerId: this._localPeerId,
-      });
+  /** Detects `leave()`/`destroy()` being called while `join()` was awaiting media or signaling. */
+  private throwIfJoinAborted(options: JoinOptions): void {
+    if (this.lastJoinOptions === options) return;
+    if (this.lastJoinOptions === null) {
+      // Media may have been captured after cleanup ran; release it.
+      this.media.stopLocalMedia();
+      this.participants.delete(options.peerId);
     }
+    const aborted = new Error('Call left before join completed.');
+    aborted.name = ABORTED_ERROR_NAME;
+    throw aborted;
+  }
 
-    await this.cleanupRoom();
-    await this.signaling.disconnect();
-    this.setState('disconnected');
+  async leave(): Promise<void> {
+    this.leaving = true;
+    try {
+      if (this._roomId && this._localPeerId && this.signaling.state === 'connected') {
+        this.signaling.send({
+          type: 'leave',
+          roomId: this._roomId,
+          peerId: this._localPeerId,
+        });
+      }
+
+      await this.cleanupRoom();
+      await this.signaling.disconnect();
+      this.setState('disconnected');
+    } finally {
+      this.leaving = false;
+    }
   }
 
   // --- Audio & Video Controls ---
@@ -238,9 +293,9 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
     });
 
     this.media.on('trackChanged', ({ kind, track }) => {
-      if (this._state === 'connected') {
+      if (this._state === 'connected' && this.transportActive) {
         void this.transport.replaceTrack(kind, track).catch((err) => {
-          this.emit('error', err instanceof Error ? err : new Error(String(err)));
+          this.emit('error', toError(err));
         });
       }
     });
@@ -265,16 +320,120 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
 
   private bindSignalingEvents(): void {
     this.unsubSignalMsg = this.signaling.onMessage((message) => {
-      void this.handleSignalMessage(message);
+      this.enqueue(() => this.handleSignalMessage(message));
     });
 
     this.unsubSignalState = this.signaling.onStateChange((sigState) => {
       if (sigState === 'reconnecting' && this._state === 'connected') {
         this.setState('reconnecting');
-      } else if (sigState === 'connected' && this._state === 'reconnecting') {
-        this.setState('connected');
+        // The server drops our session (and notifies peers with `peer-left`) when the socket closes,
+        // so the current peer connections / SFU session are dead. Tear them down now so stale
+        // offers/candidates are not replayed, and rebuild them once we are re-joined.
+        this.enqueue(() => this.suspendTransport());
+      } else if (sigState === 'connected' && this._state === 'reconnecting' && this.lastJoinOptions) {
+        this.rejoinRetries = 0;
+        this.startRejoin();
+      } else if (
+        sigState === 'disconnected' &&
+        !this.leaving &&
+        (this._state === 'reconnecting' || this._state === 'connected')
+      ) {
+        // The signaling adapter gave up reconnecting; don't leave the call stuck in `reconnecting`.
+        void this.failCall(new Error('Signaling connection lost and could not be re-established.'));
       }
     });
+  }
+
+  private enqueue(task: () => Promise<void>): void {
+    this.signalQueue = this.signalQueue.then(task).catch((err) => {
+      this.emit('error', toError(err));
+    });
+  }
+
+  private sendJoin(options: JoinOptions): void {
+    this.signaling.send({
+      type: 'join',
+      roomId: options.roomId,
+      peerId: options.peerId,
+      displayName: options.displayName,
+      metadata: options.metadata,
+      token: options.token,
+    });
+  }
+
+  /** Re-join the room after a signaling reconnect, bounded by `joinTimeoutMs`. */
+  private startRejoin(): void {
+    const opts = this.lastJoinOptions;
+    if (!opts) return;
+    this.rejoinPending = true;
+    this.clearRejoinTimer();
+    this.clearJoinTimer();
+    const timeoutMs = opts.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
+    if (timeoutMs > 0) {
+      this.joinTimer = setTimeout(() => {
+        this.joinTimer = null;
+        if (this.rejoinPending) {
+          void this.failCall(
+            new Error(`Timed out re-joining room "${opts.roomId}" after ${timeoutMs}ms.`)
+          );
+        }
+      }, timeoutMs);
+    }
+    this.sendJoin(opts);
+  }
+
+  private handleRejoinError(code: string, err: Error): void {
+    if (code === 'PEER_ID_IN_USE' && this.rejoinRetries < MAX_REJOIN_RETRIES) {
+      // The server has not yet noticed our previous socket died; retry shortly.
+      this.rejoinRetries += 1;
+      this.clearJoinTimer();
+      this.clearRejoinTimer();
+      this.rejoinTimer = setTimeout(() => {
+        this.rejoinTimer = null;
+        if (this._state === 'reconnecting' && this.signaling.state === 'connected') {
+          this.startRejoin();
+        }
+      }, REJOIN_RETRY_DELAY_MS);
+      return;
+    }
+    if (code === 'PEER_ID_IN_USE' || FATAL_JOIN_ERROR_CODES.has(code)) {
+      void this.failCall(err);
+      return;
+    }
+    this.emit('error', err);
+  }
+
+  private async failCall(error: Error): Promise<void> {
+    if (this._state === 'failed' || this._state === 'disconnected' || this._state === 'idle') return;
+    this.setState('failed');
+    this.emit('error', error);
+    await this.cleanupRoom();
+    // Stop any further automatic reconnect attempts for this session.
+    this.leaving = true;
+    try {
+      await this.signaling.disconnect();
+    } finally {
+      this.leaving = false;
+    }
+  }
+
+  /** Destroys the media transport (peer connections / SFU session) but keeps room membership state. */
+  private async suspendTransport(): Promise<void> {
+    if (!this.transportActive) return;
+    this.transportActive = false;
+    await this.transport.destroy();
+    for (const participant of Array.from(this.participants.values())) {
+      if (participant.isLocal) continue;
+      const updated: Participant = {
+        ...participant,
+        audioTrack: null,
+        videoTrack: null,
+        stream: null,
+        connectionState: 'disconnected',
+      };
+      this.participants.set(participant.id, updated);
+      this.emit('participantUpdated', updated);
+    }
   }
 
   private async handleSignalMessage(message: SignalMessage): Promise<void> {
@@ -301,9 +460,12 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
         case 'error': {
           const err = new Error(`[${message.code}] ${message.message}`);
           if (this.joinRejecter) {
+            this.clearJoinTimer();
             this.joinRejecter(err);
             this.joinResolver = null;
             this.joinRejecter = null;
+          } else if (this.rejoinPending) {
+            this.handleRejoinError(message.code, err);
           } else {
             this.emit('error', err);
           }
@@ -313,7 +475,7 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
           break;
       }
     } catch (err) {
-      this.emit('error', err instanceof Error ? err : new Error(String(err)));
+      this.emit('error', toError(err));
     }
   }
 
@@ -321,6 +483,17 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
     message: Extract<SignalMessage, { type: 'joined' }>
   ): Promise<void> {
     if (!this._roomId || !this._localPeerId) return;
+    if (message.roomId !== this._roomId) return;
+
+    const isRejoin = this._state === 'reconnecting';
+    if (isRejoin) {
+      this.rejoinPending = false;
+      this.rejoinRetries = 0;
+      this.clearRejoinTimer();
+    }
+
+    // Defensive: never init a transport twice without tearing it down first.
+    await this.suspendTransport();
 
     const iceServers =
       message.iceServers && message.iceServers.length > 0
@@ -340,6 +513,7 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
         this.handlePeerConnectionStateChange(peerId, state),
       onError: (err) => this.emit('error', err),
     });
+    this.transportActive = true;
 
     if (this.media.currentAudioTrack) {
       await this.transport.publishTrack(this.media.currentAudioTrack, 'audio');
@@ -348,22 +522,48 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
       await this.transport.publishTrack(this.media.currentVideoTrack, 'video');
     }
 
+    if (isRejoin) {
+      // Reconcile presence: drop anyone who left while we were disconnected.
+      const present = new Set(message.participants.map((p) => p.id));
+      for (const participant of this.getRemoteParticipants()) {
+        if (!present.has(participant.id)) {
+          this.participants.delete(participant.id);
+          this.emit('participantLeft', participant.id);
+        }
+      }
+    }
+
     for (const remote of message.participants) {
       if (remote.id === this._localPeerId) continue;
       await this.onPeerJoined(remote);
     }
 
     this.setState('connected');
+    this.clearJoinTimer();
     if (this.joinResolver) {
       this.joinResolver();
       this.joinResolver = null;
       this.joinRejecter = null;
     }
+
+    // The server assumes audio/video are enabled on join; publish our real mute state.
+    this.broadcastMediaState();
   }
 
   private async onPeerJoined(info: RemoteParticipantInfo): Promise<void> {
     if (info.id === this._localPeerId) return;
-    if (!this.participants.has(info.id)) {
+    const existing = this.participants.get(info.id);
+    if (existing) {
+      const updated: Participant = {
+        ...existing,
+        displayName: info.displayName ?? existing.displayName,
+        metadata: info.metadata ?? existing.metadata,
+        audioEnabled: info.audioEnabled ?? existing.audioEnabled,
+        videoEnabled: info.videoEnabled ?? existing.videoEnabled,
+      };
+      this.participants.set(info.id, updated);
+      this.emit('participantUpdated', updated);
+    } else {
       const participant: Participant = {
         id: info.id,
         displayName: info.displayName,
@@ -399,6 +599,7 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
 
   private handleRemoteTrack(peerId: string, track: MediaStreamTrack, kind: TrackKind): void {
     let participant = this.participants.get(peerId);
+    const isNew = !participant;
     if (!participant) {
       participant = {
         id: peerId,
@@ -425,6 +626,9 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
     };
 
     this.participants.set(peerId, updated);
+    if (isNew) {
+      this.emit('participantJoined', updated);
+    }
     this.emit('trackSubscribed', { peerId, track, kind });
     this.emit('participantUpdated', updated);
   }
@@ -469,9 +673,34 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
     });
   }
 
+  private clearJoinTimer(): void {
+    if (this.joinTimer) {
+      clearTimeout(this.joinTimer);
+      this.joinTimer = null;
+    }
+  }
+
+  private clearRejoinTimer(): void {
+    if (this.rejoinTimer) {
+      clearTimeout(this.rejoinTimer);
+      this.rejoinTimer = null;
+    }
+  }
+
   private async cleanupRoom(): Promise<void> {
+    this.clearJoinTimer();
+    this.clearRejoinTimer();
+    this.rejoinPending = false;
+    this.rejoinRetries = 0;
+    if (this.joinRejecter) {
+      const aborted = new Error('Call left before join completed.');
+      aborted.name = ABORTED_ERROR_NAME;
+      this.joinRejecter(aborted);
+    }
     this.joinResolver = null;
     this.joinRejecter = null;
+    this.lastJoinOptions = null;
+    this.transportActive = false;
     await this.transport.destroy();
     this.media.stopLocalMedia();
     this.participants.clear();

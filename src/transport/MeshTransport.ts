@@ -11,6 +11,14 @@ interface PeerEntry {
   senders: Partial<Record<TrackKind, RTCRtpSender>>;
 }
 
+export interface MeshTransportOptions {
+  /**
+   * Automatically call `RTCPeerConnection.restartIce()` when a peer connection transitions to
+   * `failed` (e.g. after a network change). Defaults to `true`.
+   */
+  restartIceOnFailure?: boolean;
+}
+
 /**
  * Built-in WebRTC Mesh (P2P) transport using the Perfect Negotiation pattern.
  * Works out of the box for 1-to-1 and small group calls with zero media server overhead.
@@ -20,6 +28,11 @@ export class MeshTransport implements MediaTransport {
   private ctx: MediaTransportContext | null = null;
   private peers = new Map<string, PeerEntry>();
   private localTracks: Partial<Record<TrackKind, MediaStreamTrack>> = {};
+  private readonly restartIceOnFailure: boolean;
+
+  constructor(options: MeshTransportOptions = {}) {
+    this.restartIceOnFailure = options.restartIceOnFailure ?? true;
+  }
 
   async init(context: MediaTransportContext): Promise<void> {
     this.ctx = context;
@@ -84,6 +97,21 @@ export class MeshTransport implements MediaTransport {
 
     for (const entry of this.peers.values()) {
       await this.attachOrReplaceTrack(entry, kind, track);
+    }
+  }
+
+  /**
+   * Triggers ICE restart for a specific peer or all connected peers.
+   */
+  restartIce(peerId?: string): void {
+    const targets = peerId
+      ? ([this.peers.get(peerId)].filter(Boolean) as PeerEntry[])
+      : Array.from(this.peers.values());
+
+    for (const entry of targets) {
+      if (typeof entry.pc.restartIce === 'function') {
+        entry.pc.restartIce();
+      }
     }
   }
 
@@ -171,7 +199,13 @@ export class MeshTransport implements MediaTransport {
     };
 
     pc.onconnectionstatechange = () => {
-      this.ctx?.onPeerConnectionStateChange(remotePeerId, pc.connectionState);
+      const state = pc.connectionState;
+      this.ctx?.onPeerConnectionStateChange(remotePeerId, state);
+      // Recover from transient network failures (Wi-Fi <-> cellular, NAT rebinding, etc.).
+      // Perfect negotiation resolves glare if both sides restart simultaneously.
+      if (state === 'failed' && this.restartIceOnFailure && typeof pc.restartIce === 'function') {
+        pc.restartIce();
+      }
     };
 
     this.peers.set(remotePeerId, entry);
@@ -214,6 +248,11 @@ export class MeshTransport implements MediaTransport {
 
     entry.ignoreOffer = !entry.polite && offerCollision;
     if (entry.ignoreOffer) {
+      return;
+    }
+
+    // Drop stale/duplicate answers (e.g. for an offer we rolled back during glare).
+    if (description.type === 'answer' && pc.signalingState !== 'have-local-offer') {
       return;
     }
 

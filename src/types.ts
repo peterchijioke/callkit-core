@@ -53,6 +53,8 @@ export interface JoinOptions {
   token?: string;
   /** Initial media capture options. Defaults to `{ audio: true, video: true }`. Pass `false` to join without capturing local media. */
   media?: MediaConstraintsOptions | false;
+  /** Maximum time in ms to wait for server `joined` confirmation. Defaults to `15000`. */
+  joinTimeoutMs?: number;
 }
 
 export interface SelectedDevices {

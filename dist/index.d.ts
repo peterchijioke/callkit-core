@@ -51,6 +51,8 @@ interface JoinOptions {
     token?: string;
     /** Initial media capture options. Defaults to `{ audio: true, video: true }`. Pass `false` to join without capturing local media. */
     media?: MediaConstraintsOptions | false;
+    /** Maximum time in ms to wait for server `joined` confirmation. Defaults to `15000`. */
+    joinTimeoutMs?: number;
 }
 interface SelectedDevices {
     audioInputId: string | null;
@@ -282,6 +284,16 @@ declare class CallClient extends TypedEventEmitter<CallClientEvents> {
     private unsubSignalState;
     private joinResolver;
     private joinRejecter;
+    private joinTimer;
+    private lastJoinOptions;
+    /** Serializes inbound signal handling so async handlers never interleave (e.g. offers during `joined`). */
+    private signalQueue;
+    /** Whether `transport.init()` has completed and the transport has not been torn down since. */
+    private transportActive;
+    private leaving;
+    private rejoinPending;
+    private rejoinRetries;
+    private rejoinTimer;
     constructor(options: CallClientOptions);
     get state(): CallState;
     get roomId(): string | null;
@@ -291,6 +303,8 @@ declare class CallClient extends TypedEventEmitter<CallClientEvents> {
     getRemoteParticipants(): Participant[];
     getParticipant(peerId: string): Participant | undefined;
     join(options: JoinOptions): Promise<void>;
+    /** Detects `leave()`/`destroy()` being called while `join()` was awaiting media or signaling. */
+    private throwIfJoinAborted;
     leave(): Promise<void>;
     setAudioEnabled(enabled: boolean): boolean;
     toggleAudio(): boolean;
@@ -304,6 +318,14 @@ declare class CallClient extends TypedEventEmitter<CallClientEvents> {
     destroy(): Promise<void>;
     private bindMediaEvents;
     private bindSignalingEvents;
+    private enqueue;
+    private sendJoin;
+    /** Re-join the room after a signaling reconnect, bounded by `joinTimeoutMs`. */
+    private startRejoin;
+    private handleRejoinError;
+    private failCall;
+    /** Destroys the media transport (peer connections / SFU session) but keeps room membership state. */
+    private suspendTransport;
     private handleSignalMessage;
     private onJoined;
     private onPeerJoined;
@@ -313,6 +335,8 @@ declare class CallClient extends TypedEventEmitter<CallClientEvents> {
     private handleRemoteTrackRemoved;
     private handlePeerConnectionStateChange;
     private broadcastMediaState;
+    private clearJoinTimer;
+    private clearRejoinTimer;
     private cleanupRoom;
     private setState;
 }
@@ -344,6 +368,15 @@ interface WebSocketSignalingOptions {
     maxReconnectDelayMs?: number;
     /** Heartbeat ping interval in ms (`0` to disable). Defaults to `25000`. */
     heartbeatIntervalMs?: number;
+    /**
+     * If no frame is received for this long, the socket is considered dead and a reconnect is forced.
+     * Only enforced once the server has answered at least one heartbeat `ping` with a `pong`, so
+     * servers that don't implement pong are never disconnected. Defaults to `2 * heartbeatIntervalMs + 5000`
+     * (`0` to disable).
+     */
+    heartbeatTimeoutMs?: number;
+    /** Maximum queued outbound messages while connecting/reconnecting. Defaults to `100`. */
+    maxQueueSize?: number;
     /** Custom WebSocket constructor (useful for Node or React Native overrides). */
     WebSocketImpl?: WebSocketConstructor;
 }
@@ -357,6 +390,9 @@ declare class WebSocketSignalingAdapter implements SignalingAdapter {
     private reconnectAttempts;
     private reconnectTimer;
     private heartbeatTimer;
+    private connectPromise;
+    private lastFrameAt;
+    private pongSeen;
     private readonly url;
     private readonly protocols?;
     private readonly reconnect;
@@ -364,10 +400,13 @@ declare class WebSocketSignalingAdapter implements SignalingAdapter {
     private readonly reconnectDelayMs;
     private readonly maxReconnectDelayMs;
     private readonly heartbeatIntervalMs;
+    private readonly heartbeatTimeoutMs;
+    private readonly maxQueueSize;
     private readonly WebSocketImpl?;
     constructor(options: WebSocketSignalingOptions);
     get state(): SignalingState;
     connect(): Promise<void>;
+    private handleSocketClosed;
     disconnect(): Promise<void>;
     send(message: SignalMessage): void;
     onMessage(handler: (message: SignalMessage) => void): () => void;
@@ -380,6 +419,13 @@ declare class WebSocketSignalingAdapter implements SignalingAdapter {
     private clearTimers;
 }
 
+interface MeshTransportOptions {
+    /**
+     * Automatically call `RTCPeerConnection.restartIce()` when a peer connection transitions to
+     * `failed` (e.g. after a network change). Defaults to `true`.
+     */
+    restartIceOnFailure?: boolean;
+}
 /**
  * Built-in WebRTC Mesh (P2P) transport using the Perfect Negotiation pattern.
  * Works out of the box for 1-to-1 and small group calls with zero media server overhead.
@@ -389,6 +435,8 @@ declare class MeshTransport implements MediaTransport {
     private ctx;
     private peers;
     private localTracks;
+    private readonly restartIceOnFailure;
+    constructor(options?: MeshTransportOptions);
     init(context: MediaTransportContext): Promise<void>;
     handlePeerJoined(peerId: string): Promise<void>;
     handlePeerLeft(peerId: string): Promise<void>;
@@ -396,6 +444,10 @@ declare class MeshTransport implements MediaTransport {
     publishTrack(track: MediaStreamTrack, kind: TrackKind): Promise<void>;
     unpublishTrack(kind: TrackKind): Promise<void>;
     replaceTrack(kind: TrackKind, track: MediaStreamTrack | null): Promise<void>;
+    /**
+     * Triggers ICE restart for a specific peer or all connected peers.
+     */
+    restartIce(peerId?: string): void;
     destroy(): Promise<void>;
     private createPeerEntry;
     private attachOrReplaceTrack;
@@ -445,4 +497,4 @@ declare class SfuTransport implements MediaTransport {
     destroy(): Promise<void>;
 }
 
-export { BrowserMediaAdapter, CallClient, type CallClientEvents, type CallClientOptions, type CallDeviceInfo, type CallMediaDeviceKind, type CallState, type IceServerConfig, type JoinOptions, type MediaAdapter, type MediaConstraintsOptions, MediaController, type MediaControllerEvents, type MediaTransport, type MediaTransportContext, MeshTransport, type Participant, type RemoteParticipantInfo, type SelectedDevices, type SfuDriver, SfuTransport, type SignalMessage, type SignalingAdapter, type SignalingState, type TrackKind, TypedEventEmitter, type WebSocketConstructor, type WebSocketLike, WebSocketSignalingAdapter, type WebSocketSignalingOptions };
+export { BrowserMediaAdapter, CallClient, type CallClientEvents, type CallClientOptions, type CallDeviceInfo, type CallMediaDeviceKind, type CallState, type IceServerConfig, type JoinOptions, type MediaAdapter, type MediaConstraintsOptions, MediaController, type MediaControllerEvents, type MediaTransport, type MediaTransportContext, MeshTransport, type MeshTransportOptions, type Participant, type RemoteParticipantInfo, type SelectedDevices, type SfuDriver, SfuTransport, type SignalMessage, type SignalingAdapter, type SignalingState, type TrackKind, TypedEventEmitter, type WebSocketConstructor, type WebSocketLike, WebSocketSignalingAdapter, type WebSocketSignalingOptions };

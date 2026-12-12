@@ -13,7 +13,7 @@ export { BrowserMediaAdapter, type MediaAdapter } from './media/MediaAdapter';
 export { MediaController, type MediaControllerEvents } from './media/MediaController';
 
 export type { MediaTransport, MediaTransportContext } from './transport/MediaTransport';
-export { MeshTransport } from './transport/MeshTransport';
+export { MeshTransport, type MeshTransportOptions } from './transport/MeshTransport';
 export { SfuTransport, type SfuDriver } from './transport/SfuTransport';
 
 export type {

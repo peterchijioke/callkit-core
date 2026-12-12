@@ -28,6 +28,15 @@ export interface WebSocketSignalingOptions {
   maxReconnectDelayMs?: number;
   /** Heartbeat ping interval in ms (`0` to disable). Defaults to `25000`. */
   heartbeatIntervalMs?: number;
+  /**
+   * If no frame is received for this long, the socket is considered dead and a reconnect is forced.
+   * Only enforced once the server has answered at least one heartbeat `ping` with a `pong`, so
+   * servers that don't implement pong are never disconnected. Defaults to `2 * heartbeatIntervalMs + 5000`
+   * (`0` to disable).
+   */
+  heartbeatTimeoutMs?: number;
+  /** Maximum queued outbound messages while connecting/reconnecting. Defaults to `100`. */
+  maxQueueSize?: number;
   /** Custom WebSocket constructor (useful for Node or React Native overrides). */
   WebSocketImpl?: WebSocketConstructor;
 }
@@ -44,6 +53,9 @@ export class WebSocketSignalingAdapter implements SignalingAdapter {
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private connectPromise: Promise<void> | null = null;
+  private lastFrameAt = 0;
+  private pongSeen = false;
 
   private readonly url: string;
   private readonly protocols?: string | string[];
@@ -52,6 +64,8 @@ export class WebSocketSignalingAdapter implements SignalingAdapter {
   private readonly reconnectDelayMs: number;
   private readonly maxReconnectDelayMs: number;
   private readonly heartbeatIntervalMs: number;
+  private readonly heartbeatTimeoutMs: number;
+  private readonly maxQueueSize: number;
   private readonly WebSocketImpl?: WebSocketConstructor;
 
   constructor(options: WebSocketSignalingOptions) {
@@ -62,6 +76,10 @@ export class WebSocketSignalingAdapter implements SignalingAdapter {
     this.reconnectDelayMs = options.reconnectDelayMs ?? 1000;
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 15000;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 25000;
+    this.heartbeatTimeoutMs =
+      options.heartbeatTimeoutMs ??
+      (this.heartbeatIntervalMs > 0 ? this.heartbeatIntervalMs * 2 + 5000 : 0);
+    this.maxQueueSize = options.maxQueueSize ?? 100;
     this.WebSocketImpl = options.WebSocketImpl;
   }
 
@@ -72,6 +90,10 @@ export class WebSocketSignalingAdapter implements SignalingAdapter {
   connect(): Promise<void> {
     if (this._state === 'connected') {
       return Promise.resolve();
+    }
+    // Share an in-flight attempt instead of opening a second socket.
+    if (this.connectPromise) {
+      return this.connectPromise;
     }
 
     this.manualDisconnect = false;
@@ -86,13 +108,15 @@ export class WebSocketSignalingAdapter implements SignalingAdapter {
 
     this.setState(this.reconnectAttempts > 0 ? 'reconnecting' : 'connecting');
 
-    return new Promise<void>((resolve, reject) => {
+    const attempt = new Promise<void>((resolve, reject) => {
       let settled = false;
       const socket = this.protocols ? new WS(this.url, this.protocols) : new WS(this.url);
       this.ws = socket;
 
       socket.onopen = () => {
         this.reconnectAttempts = 0;
+        this.lastFrameAt = Date.now();
+        this.pongSeen = false;
         this.setState('connected');
         this.startHeartbeat();
         this.flushQueue();
@@ -103,6 +127,7 @@ export class WebSocketSignalingAdapter implements SignalingAdapter {
       };
 
       socket.onmessage = (event) => {
+        this.lastFrameAt = Date.now();
         try {
           const raw = typeof event.data === 'string' ? event.data : String(event.data);
           const parsed = JSON.parse(raw) as SignalMessage;
@@ -111,6 +136,7 @@ export class WebSocketSignalingAdapter implements SignalingAdapter {
             return;
           }
           if (parsed.type === 'pong') {
+            this.pongSeen = true;
             return;
           }
           for (const handler of this.messageHandlers) {
@@ -129,32 +155,50 @@ export class WebSocketSignalingAdapter implements SignalingAdapter {
       };
 
       socket.onclose = () => {
-        this.stopHeartbeat();
-        this.ws = null;
-
         if (!settled) {
           settled = true;
           reject(new Error(`WebSocket closed before opening for ${this.url}`));
         }
-
-        if (this.manualDisconnect) {
-          this.setState('disconnected');
-          return;
-        }
-
-        if (this.reconnect && this.reconnectAttempts < this.maxReconnectAttempts) {
-          this.scheduleReconnect();
-        } else {
-          this.setState('disconnected');
-        }
+        // Ignore late close events from sockets we already replaced or manually closed.
+        if (this.ws !== socket) return;
+        this.handleSocketClosed();
       };
     });
+
+    const tracked = attempt.finally(() => {
+      if (this.connectPromise === tracked) {
+        this.connectPromise = null;
+      }
+    });
+    this.connectPromise = tracked;
+    return tracked;
+  }
+
+  private handleSocketClosed(): void {
+    this.stopHeartbeat();
+    this.ws = null;
+
+    if (this.manualDisconnect) {
+      this.setState('disconnected');
+      return;
+    }
+
+    // Messages queued while the link was down belong to the old session (stale offers/candidates);
+    // the call layer re-syncs by re-joining after reconnect.
+    this.pendingQueue = [];
+
+    if (this.reconnect && this.reconnectAttempts < this.maxReconnectAttempts) {
+      this.scheduleReconnect();
+    } else {
+      this.setState('disconnected');
+    }
   }
 
   async disconnect(): Promise<void> {
     this.manualDisconnect = true;
     this.clearTimers();
     this.pendingQueue = [];
+    this.connectPromise = null;
     if (this.ws) {
       try {
         this.ws.close(1000, 'Client disconnected');
@@ -170,6 +214,9 @@ export class WebSocketSignalingAdapter implements SignalingAdapter {
     if (this.ws && this.ws.readyState === WS_OPEN) {
       this.ws.send(JSON.stringify(message));
     } else {
+      if (this.pendingQueue.length >= this.maxQueueSize) {
+        this.pendingQueue.shift();
+      }
       this.pendingQueue.push(message);
     }
   }
@@ -224,9 +271,29 @@ export class WebSocketSignalingAdapter implements SignalingAdapter {
     this.stopHeartbeat();
     if (this.heartbeatIntervalMs <= 0) return;
     this.heartbeatTimer = setInterval(() => {
-      if (this.ws && this.ws.readyState === WS_OPEN) {
-        this.ws.send(JSON.stringify({ type: 'ping', timestamp: Date.now() }));
+      const socket = this.ws;
+      if (!socket || socket.readyState !== WS_OPEN) return;
+
+      if (
+        this.pongSeen &&
+        this.heartbeatTimeoutMs > 0 &&
+        Date.now() - this.lastFrameAt > this.heartbeatTimeoutMs
+      ) {
+        // Half-open connection: browsers may take minutes to fire `onclose` on their own.
+        socket.onopen = null;
+        socket.onmessage = null;
+        socket.onerror = null;
+        socket.onclose = null;
+        try {
+          socket.close(4000, 'Heartbeat timeout');
+        } catch {
+          // Ignore close errors
+        }
+        this.handleSocketClosed();
+        return;
       }
+
+      socket.send(JSON.stringify({ type: 'ping', timestamp: Date.now() }));
     }, this.heartbeatIntervalMs);
   }
 
