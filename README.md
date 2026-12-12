@@ -2,6 +2,8 @@
 
 Framework-agnostic, SFU-ready WebRTC audio and video call engine with transport-agnostic signaling, pluggable media transports, and full audio/video device controls.
 
+> **Live Demo:** Try a real-time WebRTC call in your browser at **[packages-site.vercel.app/demo/callkit](https://packages-site.vercel.app/demo/callkit)** (powered by [`callkit-backend`](https://github.com/peterchijioke/callkit-backend)).
+
 ## Companion Packages
 
 | Package | Purpose |
