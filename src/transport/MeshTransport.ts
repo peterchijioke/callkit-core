@@ -101,6 +101,19 @@ export class MeshTransport implements MediaTransport {
   }
 
   /**
+   * Returns the raw WebRTC `RTCStatsReport` for a remote peer, or `null` if unavailable.
+   */
+  async getStats(peerId: string): Promise<RTCStatsReport | null> {
+    const entry = this.peers.get(peerId);
+    if (!entry || typeof entry.pc.getStats !== 'function') return null;
+    try {
+      return await entry.pc.getStats();
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Triggers ICE restart for a specific peer or all connected peers.
    */
   restartIce(peerId?: string): void {

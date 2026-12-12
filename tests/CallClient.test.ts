@@ -534,4 +534,98 @@ describe('MeshTransport', () => {
     expect(client.getParticipant('bob')?.connectionState).toBe('failed');
     await client.leave();
   });
+
+  it('polls getStats(), detects relay path + silent video freeze, and triggers restartIce()', async () => {
+    vi.useFakeTimers();
+    try {
+      const signaling = new MockSignalingAdapter();
+      const mediaAdapter = createMockMediaAdapter();
+      const client = new CallClient({
+        signaling,
+        mediaAdapter,
+        statsIntervalMs: 1000,
+        autoRestartIceOnFreeze: true,
+      });
+
+      const joinPromise = client.join({ roomId: 'room-1', peerId: 'alice' });
+      await vi.advanceTimersByTimeAsync(0);
+      signaling.receive({
+        type: 'joined',
+        roomId: 'room-1',
+        peerId: 'alice',
+        participants: [{ id: 'bob' }],
+      });
+      await joinPromise;
+
+      const pc = (mediaAdapter.createPeerConnection as ReturnType<typeof vi.fn>).mock.results[0]
+        .value as RTCPeerConnection & {
+        restartIce: ReturnType<typeof vi.fn>;
+        getStats: ReturnType<typeof vi.fn>;
+      };
+      pc.restartIce = vi.fn();
+
+      // Simulate bob connected with an incoming video track
+      (pc as { connectionState: RTCPeerConnectionState }).connectionState = 'connected';
+      (pc.onconnectionstatechange as () => void)();
+      (pc.ontrack as (ev: { track: MediaStreamTrack }) => void)({
+        track: createMockTrack('video', 'remote-vid-1', 'remote'),
+      });
+
+      let framesDecoded = 100;
+      let bytesReceived = 10_000;
+      pc.getStats = vi.fn(async () => {
+        const entries = new Map<string, unknown>([
+          [
+            'pair-1',
+            {
+              id: 'pair-1',
+              type: 'candidate-pair',
+              state: 'succeeded',
+              nominated: true,
+              localCandidateId: 'loc-1',
+              remoteCandidateId: 'rem-1',
+              currentRoundTripTime: 0.085,
+            },
+          ],
+          ['loc-1', { id: 'loc-1', type: 'local-candidate', candidateType: 'relay' }],
+          ['rem-1', { id: 'rem-1', type: 'remote-candidate', candidateType: 'srflx' }],
+          [
+            'in-vid',
+            {
+              id: 'in-vid',
+              type: 'inbound-rtp',
+              kind: 'video',
+              bytesReceived,
+              packetsReceived: 200,
+              packetsLost: 2,
+              jitter: 0.015,
+              framesDecoded,
+            },
+          ],
+        ]);
+        return entries as unknown as RTCStatsReport;
+      });
+
+      const emitted: Array<{ pathType: string; rttMs: number | null; videoFrozen: boolean; quality: string }> = [];
+      client.on('peerStats', (s) => emitted.push(s));
+
+      // Tick 1: initial sample (framesDecoded=100)
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(emitted[0]).toMatchObject({ pathType: 'relay', rttMs: 85, videoFrozen: false, quality: 'excellent' });
+
+      // Tick 2 & Tick 3: framesDecoded stalls at 100 -> silent freeze detected -> restartIce() called
+      bytesReceived += 2000;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(emitted[1].videoFrozen).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(emitted[2]).toMatchObject({ videoFrozen: true, quality: 'frozen' });
+      expect(pc.restartIce).toHaveBeenCalledTimes(1);
+      expect(client.getPeerStats('bob')?.quality).toBe('frozen');
+
+      await client.leave();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -2,6 +2,7 @@ import { TypedEventEmitter } from './events';
 import { BrowserMediaAdapter, type MediaAdapter } from './media/MediaAdapter';
 import { MediaController } from './media/MediaController';
 import type { SignalingAdapter } from './signaling/SignalingAdapter';
+import { computePeerStats, type PeerStatsSampleState } from './stats';
 import type { MediaTransport } from './transport/MediaTransport';
 import { MeshTransport } from './transport/MeshTransport';
 import type {
@@ -12,6 +13,7 @@ import type {
   JoinOptions,
   MediaConstraintsOptions,
   Participant,
+  PeerStats,
   RemoteParticipantInfo,
   SelectedDevices,
   SignalMessage,
@@ -26,6 +28,10 @@ export interface CallClientOptions {
   mediaAdapter?: MediaAdapter;
   /** Default ICE servers (STUN/TURN). Server-provided `iceServers` in `joined` merge on top of these. */
   iceServers?: IceServerConfig[];
+  /** WebRTC `getStats()` polling interval in ms for `peerStats` events (`0` to disable). Defaults to `2000`. */
+  statsIntervalMs?: number;
+  /** Automatically call `transport.restartIce(peerId)` when a peer's video silently freezes. Defaults to `true`. */
+  autoRestartIceOnFreeze?: boolean;
 }
 
 const DEFAULT_ICE_SERVERS: IceServerConfig[] = [
@@ -34,6 +40,8 @@ const DEFAULT_ICE_SERVERS: IceServerConfig[] = [
 ];
 
 const DEFAULT_JOIN_TIMEOUT_MS = 15_000;
+const DEFAULT_STATS_INTERVAL_MS = 2_000;
+const FREEZE_RESTART_COOLDOWN_MS = 15_000;
 /** Delay between re-join attempts while the server still holds our previous (stale) session. */
 const REJOIN_RETRY_DELAY_MS = 2_000;
 /** ~60s of retries: covers the default server heartbeat window for detecting the dead socket. */
@@ -52,11 +60,16 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
   private readonly transport: MediaTransport;
   private readonly mediaAdapter: MediaAdapter;
   private readonly defaultIceServers: IceServerConfig[];
+  private readonly statsIntervalMs: number;
+  private readonly autoRestartIceOnFreeze: boolean;
 
   private _state: CallState = 'idle';
   private _roomId: string | null = null;
   private _localPeerId: string | null = null;
   private participants = new Map<string, Participant>();
+  private latestPeerStats = new Map<string, PeerStats>();
+  private peerStatsSamples = new Map<string, PeerStatsSampleState>();
+  private statsTimer: ReturnType<typeof setInterval> | null = null;
 
   private unsubSignalMsg: (() => void) | null = null;
   private unsubSignalState: (() => void) | null = null;
@@ -80,6 +93,8 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
     this.transport = options.transport ?? new MeshTransport();
     this.mediaAdapter = options.mediaAdapter ?? new BrowserMediaAdapter();
     this.defaultIceServers = options.iceServers ?? DEFAULT_ICE_SERVERS;
+    this.statsIntervalMs = options.statsIntervalMs ?? DEFAULT_STATS_INTERVAL_MS;
+    this.autoRestartIceOnFreeze = options.autoRestartIceOnFreeze ?? true;
     this.media = new MediaController(this.mediaAdapter);
 
     this.bindMediaEvents();
@@ -113,6 +128,21 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
 
   getParticipant(peerId: string): Participant | undefined {
     return this.participants.get(peerId);
+  }
+
+  /** Returns the latest computed `PeerStats` for a remote peer, or all peers when omitted. */
+  getPeerStats(peerId: string): PeerStats | undefined;
+  getPeerStats(): Record<string, PeerStats>;
+  getPeerStats(peerId?: string): PeerStats | undefined | Record<string, PeerStats> {
+    if (peerId !== undefined) {
+      return this.latestPeerStats.get(peerId);
+    }
+    return Object.fromEntries(this.latestPeerStats.entries());
+  }
+
+  /** Triggers an ICE restart on the underlying transport (if supported) for one or all peers. */
+  restartIce(peerId?: string): void {
+    this.transport.restartIce?.(peerId);
   }
 
   async join(options: JoinOptions): Promise<void> {
@@ -419,6 +449,7 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
 
   /** Destroys the media transport (peer connections / SFU session) but keeps room membership state. */
   private async suspendTransport(): Promise<void> {
+    this.stopStatsPolling();
     if (!this.transportActive) return;
     this.transportActive = false;
     await this.transport.destroy();
@@ -539,6 +570,7 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
     }
 
     this.setState('connected');
+    this.startStatsPolling();
     this.clearJoinTimer();
     if (this.joinResolver) {
       this.joinResolver();
@@ -584,6 +616,8 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
 
   private async onPeerLeft(peerId: string): Promise<void> {
     await this.transport.handlePeerLeft(peerId);
+    this.latestPeerStats.delete(peerId);
+    this.peerStatsSamples.delete(peerId);
     if (this.participants.delete(peerId)) {
       this.emit('participantLeft', peerId);
     }
@@ -680,6 +714,53 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
     }
   }
 
+  private startStatsPolling(): void {
+    this.stopStatsPolling();
+    if (this.statsIntervalMs <= 0 || typeof this.transport.getStats !== 'function') return;
+    this.statsTimer = setInterval(() => {
+      void this.pollPeerStats();
+    }, this.statsIntervalMs);
+  }
+
+  private stopStatsPolling(): void {
+    if (this.statsTimer) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = null;
+    }
+  }
+
+  private async pollPeerStats(): Promise<void> {
+    if (this._state !== 'connected' || !this.transportActive || typeof this.transport.getStats !== 'function') {
+      return;
+    }
+    const remotes = this.getRemoteParticipants();
+    if (remotes.length === 0) return;
+
+    const now = Date.now();
+    await Promise.all(
+      remotes.map(async (participant) => {
+        const report = await this.transport.getStats?.(participant.id);
+        if (!report) return;
+        const prev = this.peerStatsSamples.get(participant.id);
+        const { stats, nextState } = computePeerStats(participant, report, prev, now);
+
+        if (
+          stats.videoFrozen &&
+          this.autoRestartIceOnFreeze &&
+          now - nextState.lastRestartAt >= FREEZE_RESTART_COOLDOWN_MS &&
+          typeof this.transport.restartIce === 'function'
+        ) {
+          nextState.lastRestartAt = now;
+          this.transport.restartIce(participant.id);
+        }
+
+        this.peerStatsSamples.set(participant.id, nextState);
+        this.latestPeerStats.set(participant.id, stats);
+        this.emit('peerStats', stats);
+      })
+    );
+  }
+
   private clearRejoinTimer(): void {
     if (this.rejoinTimer) {
       clearTimeout(this.rejoinTimer);
@@ -688,6 +769,9 @@ export class CallClient extends TypedEventEmitter<CallClientEvents> {
   }
 
   private async cleanupRoom(): Promise<void> {
+    this.stopStatsPolling();
+    this.latestPeerStats.clear();
+    this.peerStatsSamples.clear();
     this.clearJoinTimer();
     this.clearRejoinTimer();
     this.rejoinPending = false;

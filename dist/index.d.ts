@@ -135,6 +135,28 @@ type SignalMessage = {
     code: string;
     message: string;
 };
+type ConnectionPathType = 'direct' | 'relay' | 'unknown';
+type PeerQuality = 'excellent' | 'good' | 'poor' | 'frozen';
+interface PeerStats {
+    peerId: string;
+    timestamp: number;
+    /** Whether media is flowing direct P2P (`host`/`srflx`) or via a TURN `relay`. */
+    pathType: ConnectionPathType;
+    /** Round-trip time in milliseconds, if reported by the active ICE candidate pair. */
+    rttMs: number | null;
+    /** Inbound jitter in milliseconds (worst of audio/video). */
+    jitterMs: number | null;
+    /** Inbound packet loss percentage (0-100) over the last polling interval. */
+    packetLossPct: number | null;
+    /** Combined inbound audio+video bitrate in kbps over the last polling interval. */
+    inboundBitrateKbps: number | null;
+    /** Total video frames decoded so far for this peer. */
+    framesDecoded: number | null;
+    /** `true` when video is enabled & connected but `framesDecoded` has stalled across intervals. */
+    videoFrozen: boolean;
+    /** Derived overall connection quality rating. */
+    quality: PeerQuality;
+}
 interface CallClientEvents {
     stateChange: (state: CallState) => void;
     participantJoined: (participant: Participant) => void;
@@ -152,6 +174,7 @@ interface CallClientEvents {
     }) => void;
     devicesChanged: (devices: CallDeviceInfo[]) => void;
     selectedDevicesChanged: (devices: SelectedDevices) => void;
+    peerStats: (stats: PeerStats) => void;
     error: (error: Error) => void;
 }
 
@@ -258,6 +281,10 @@ interface MediaTransport {
     publishTrack(track: MediaStreamTrack, kind: TrackKind): Promise<void>;
     unpublishTrack(kind: TrackKind): Promise<void>;
     replaceTrack(kind: TrackKind, track: MediaStreamTrack | null): Promise<void>;
+    /** Optional: returns raw WebRTC stats report for a remote peer (used for call quality telemetry). */
+    getStats?(peerId: string): Promise<RTCStatsReport | null>;
+    /** Optional: triggers ICE restart for a specific peer or all peers. */
+    restartIce?(peerId?: string): void;
     destroy(): Promise<void>;
 }
 
@@ -269,6 +296,10 @@ interface CallClientOptions {
     mediaAdapter?: MediaAdapter;
     /** Default ICE servers (STUN/TURN). Server-provided `iceServers` in `joined` merge on top of these. */
     iceServers?: IceServerConfig[];
+    /** WebRTC `getStats()` polling interval in ms for `peerStats` events (`0` to disable). Defaults to `2000`. */
+    statsIntervalMs?: number;
+    /** Automatically call `transport.restartIce(peerId)` when a peer's video silently freezes. Defaults to `true`. */
+    autoRestartIceOnFreeze?: boolean;
 }
 declare class CallClient extends TypedEventEmitter<CallClientEvents> {
     readonly media: MediaController;
@@ -276,10 +307,15 @@ declare class CallClient extends TypedEventEmitter<CallClientEvents> {
     private readonly transport;
     private readonly mediaAdapter;
     private readonly defaultIceServers;
+    private readonly statsIntervalMs;
+    private readonly autoRestartIceOnFreeze;
     private _state;
     private _roomId;
     private _localPeerId;
     private participants;
+    private latestPeerStats;
+    private peerStatsSamples;
+    private statsTimer;
     private unsubSignalMsg;
     private unsubSignalState;
     private joinResolver;
@@ -302,6 +338,11 @@ declare class CallClient extends TypedEventEmitter<CallClientEvents> {
     getParticipants(): Participant[];
     getRemoteParticipants(): Participant[];
     getParticipant(peerId: string): Participant | undefined;
+    /** Returns the latest computed `PeerStats` for a remote peer, or all peers when omitted. */
+    getPeerStats(peerId: string): PeerStats | undefined;
+    getPeerStats(): Record<string, PeerStats>;
+    /** Triggers an ICE restart on the underlying transport (if supported) for one or all peers. */
+    restartIce(peerId?: string): void;
     join(options: JoinOptions): Promise<void>;
     /** Detects `leave()`/`destroy()` being called while `join()` was awaiting media or signaling. */
     private throwIfJoinAborted;
@@ -336,6 +377,9 @@ declare class CallClient extends TypedEventEmitter<CallClientEvents> {
     private handlePeerConnectionStateChange;
     private broadcastMediaState;
     private clearJoinTimer;
+    private startStatsPolling;
+    private stopStatsPolling;
+    private pollPeerStats;
     private clearRejoinTimer;
     private cleanupRoom;
     private setState;
@@ -445,6 +489,10 @@ declare class MeshTransport implements MediaTransport {
     unpublishTrack(kind: TrackKind): Promise<void>;
     replaceTrack(kind: TrackKind, track: MediaStreamTrack | null): Promise<void>;
     /**
+     * Returns the raw WebRTC `RTCStatsReport` for a remote peer, or `null` if unavailable.
+     */
+    getStats(peerId: string): Promise<RTCStatsReport | null>;
+    /**
      * Triggers ICE restart for a specific peer or all connected peers.
      */
     restartIce(peerId?: string): void;
@@ -497,4 +545,4 @@ declare class SfuTransport implements MediaTransport {
     destroy(): Promise<void>;
 }
 
-export { BrowserMediaAdapter, CallClient, type CallClientEvents, type CallClientOptions, type CallDeviceInfo, type CallMediaDeviceKind, type CallState, type IceServerConfig, type JoinOptions, type MediaAdapter, type MediaConstraintsOptions, MediaController, type MediaControllerEvents, type MediaTransport, type MediaTransportContext, MeshTransport, type MeshTransportOptions, type Participant, type RemoteParticipantInfo, type SelectedDevices, type SfuDriver, SfuTransport, type SignalMessage, type SignalingAdapter, type SignalingState, type TrackKind, TypedEventEmitter, type WebSocketConstructor, type WebSocketLike, WebSocketSignalingAdapter, type WebSocketSignalingOptions };
+export { BrowserMediaAdapter, CallClient, type CallClientEvents, type CallClientOptions, type CallDeviceInfo, type CallMediaDeviceKind, type CallState, type ConnectionPathType, type IceServerConfig, type JoinOptions, type MediaAdapter, type MediaConstraintsOptions, MediaController, type MediaControllerEvents, type MediaTransport, type MediaTransportContext, MeshTransport, type MeshTransportOptions, type Participant, type PeerQuality, type PeerStats, type RemoteParticipantInfo, type SelectedDevices, type SfuDriver, SfuTransport, type SignalMessage, type SignalingAdapter, type SignalingState, type TrackKind, TypedEventEmitter, type WebSocketConstructor, type WebSocketLike, WebSocketSignalingAdapter, type WebSocketSignalingOptions };

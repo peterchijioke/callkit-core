@@ -279,6 +279,116 @@ var MediaController = class extends TypedEventEmitter {
   }
 };
 
+// src/stats.ts
+function computePeerStats(participant, report, prev, now) {
+  const byId = /* @__PURE__ */ new Map();
+  const records = [];
+  report.forEach((raw) => {
+    const rec = raw;
+    records.push(rec);
+    if (rec.id) byId.set(rec.id, rec);
+  });
+  let selectedPairId;
+  for (const rec of records) {
+    if (rec.type === "transport" && rec.selectedCandidatePairId) {
+      selectedPairId = rec.selectedCandidatePairId;
+      break;
+    }
+  }
+  let activePair = selectedPairId ? byId.get(selectedPairId) : void 0;
+  if (!activePair) {
+    activePair = records.find(
+      (r) => r.type === "candidate-pair" && r.state === "succeeded" && (r.nominated || r.selected)
+    );
+  }
+  if (!activePair) {
+    activePair = records.find((r) => r.type === "candidate-pair" && r.state === "succeeded");
+  }
+  let pathType = "unknown";
+  let rttMs = null;
+  if (activePair) {
+    if (typeof activePair.currentRoundTripTime === "number" && Number.isFinite(activePair.currentRoundTripTime)) {
+      rttMs = Math.round(activePair.currentRoundTripTime * 1e3);
+    }
+    const localCand = activePair.localCandidateId ? byId.get(activePair.localCandidateId) : void 0;
+    const remoteCand = activePair.remoteCandidateId ? byId.get(activePair.remoteCandidateId) : void 0;
+    if (localCand?.candidateType === "relay" || remoteCand?.candidateType === "relay") {
+      pathType = "relay";
+    } else if (localCand?.candidateType || remoteCand?.candidateType) {
+      pathType = "direct";
+    }
+  }
+  let totalBytes = 0;
+  let totalPacketsReceived = 0;
+  let totalPacketsLost = 0;
+  let worstJitterMs = null;
+  let framesDecoded = null;
+  for (const rec of records) {
+    if (rec.type !== "inbound-rtp") continue;
+    const kind = rec.kind ?? rec.mediaType;
+    if (kind !== "audio" && kind !== "video") continue;
+    if (typeof rec.bytesReceived === "number") totalBytes += rec.bytesReceived;
+    if (typeof rec.packetsReceived === "number") totalPacketsReceived += rec.packetsReceived;
+    if (typeof rec.packetsLost === "number") totalPacketsLost += Math.max(0, rec.packetsLost);
+    if (typeof rec.jitter === "number" && Number.isFinite(rec.jitter)) {
+      const ms = Math.round(rec.jitter * 1e3);
+      worstJitterMs = worstJitterMs === null ? ms : Math.max(worstJitterMs, ms);
+    }
+    if (kind === "video" && typeof rec.framesDecoded === "number") {
+      framesDecoded = rec.framesDecoded;
+    }
+  }
+  let inboundBitrateKbps = null;
+  let packetLossPct = null;
+  if (prev && now > prev.timestamp) {
+    const dtSec = (now - prev.timestamp) / 1e3;
+    const dBytes = Math.max(0, totalBytes - prev.bytesReceived);
+    inboundBitrateKbps = Math.round(dBytes * 8 / dtSec / 1e3);
+    const dRecv = Math.max(0, totalPacketsReceived - prev.packetsReceived);
+    const dLost = Math.max(0, totalPacketsLost - prev.packetsLost);
+    const dTotal = dRecv + dLost;
+    packetLossPct = dTotal > 0 ? Number((dLost / dTotal * 100).toFixed(1)) : 0;
+  }
+  const expectingVideo = participant.connectionState === "connected" && participant.videoEnabled && participant.videoTrack !== null;
+  let stalledTicks = 0;
+  if (expectingVideo && framesDecoded !== null && prev && prev.framesDecoded !== null) {
+    if (framesDecoded <= prev.framesDecoded) {
+      stalledTicks = prev.stalledTicks + 1;
+    }
+  }
+  const videoFrozen = stalledTicks >= 2;
+  let quality = "excellent";
+  if (videoFrozen) {
+    quality = "frozen";
+  } else if (rttMs !== null && rttMs > 300 || packetLossPct !== null && packetLossPct >= 5 || worstJitterMs !== null && worstJitterMs > 60) {
+    quality = "poor";
+  } else if (rttMs !== null && rttMs > 150 || packetLossPct !== null && packetLossPct >= 2 || worstJitterMs !== null && worstJitterMs > 30) {
+    quality = "good";
+  }
+  const nextState = {
+    timestamp: now,
+    bytesReceived: totalBytes,
+    packetsReceived: totalPacketsReceived,
+    packetsLost: totalPacketsLost,
+    framesDecoded,
+    stalledTicks,
+    lastRestartAt: prev?.lastRestartAt ?? 0
+  };
+  const stats = {
+    peerId: participant.id,
+    timestamp: now,
+    pathType,
+    rttMs,
+    jitterMs: worstJitterMs,
+    packetLossPct,
+    inboundBitrateKbps,
+    framesDecoded,
+    videoFrozen,
+    quality
+  };
+  return { stats, nextState };
+}
+
 // src/transport/MeshTransport.ts
 var MeshTransport = class {
   name = "mesh";
@@ -342,6 +452,18 @@ var MeshTransport = class {
     }
     for (const entry of this.peers.values()) {
       await this.attachOrReplaceTrack(entry, kind, track);
+    }
+  }
+  /**
+   * Returns the raw WebRTC `RTCStatsReport` for a remote peer, or `null` if unavailable.
+   */
+  async getStats(peerId) {
+    const entry = this.peers.get(peerId);
+    if (!entry || typeof entry.pc.getStats !== "function") return null;
+    try {
+      return await entry.pc.getStats();
+    } catch {
+      return null;
     }
   }
   /**
@@ -530,6 +652,8 @@ var DEFAULT_ICE_SERVERS = [
   { urls: "stun:stun1.l.google.com:19302" }
 ];
 var DEFAULT_JOIN_TIMEOUT_MS = 15e3;
+var DEFAULT_STATS_INTERVAL_MS = 2e3;
+var FREEZE_RESTART_COOLDOWN_MS = 15e3;
 var REJOIN_RETRY_DELAY_MS = 2e3;
 var MAX_REJOIN_RETRIES = 30;
 var FATAL_JOIN_ERROR_CODES = /* @__PURE__ */ new Set(["UNAUTHORIZED", "ROOM_FULL", "INVALID_JOIN"]);
@@ -543,10 +667,15 @@ var CallClient = class extends TypedEventEmitter {
   transport;
   mediaAdapter;
   defaultIceServers;
+  statsIntervalMs;
+  autoRestartIceOnFreeze;
   _state = "idle";
   _roomId = null;
   _localPeerId = null;
   participants = /* @__PURE__ */ new Map();
+  latestPeerStats = /* @__PURE__ */ new Map();
+  peerStatsSamples = /* @__PURE__ */ new Map();
+  statsTimer = null;
   unsubSignalMsg = null;
   unsubSignalState = null;
   joinResolver = null;
@@ -567,6 +696,8 @@ var CallClient = class extends TypedEventEmitter {
     this.transport = options.transport ?? new MeshTransport();
     this.mediaAdapter = options.mediaAdapter ?? new BrowserMediaAdapter();
     this.defaultIceServers = options.iceServers ?? DEFAULT_ICE_SERVERS;
+    this.statsIntervalMs = options.statsIntervalMs ?? DEFAULT_STATS_INTERVAL_MS;
+    this.autoRestartIceOnFreeze = options.autoRestartIceOnFreeze ?? true;
     this.media = new MediaController(this.mediaAdapter);
     this.bindMediaEvents();
     this.bindSignalingEvents();
@@ -592,6 +723,16 @@ var CallClient = class extends TypedEventEmitter {
   }
   getParticipant(peerId) {
     return this.participants.get(peerId);
+  }
+  getPeerStats(peerId) {
+    if (peerId !== void 0) {
+      return this.latestPeerStats.get(peerId);
+    }
+    return Object.fromEntries(this.latestPeerStats.entries());
+  }
+  /** Triggers an ICE restart on the underlying transport (if supported) for one or all peers. */
+  restartIce(peerId) {
+    this.transport.restartIce?.(peerId);
   }
   async join(options) {
     if (this._state === "connecting" || this._state === "connected" || this._state === "reconnecting") {
@@ -844,6 +985,7 @@ var CallClient = class extends TypedEventEmitter {
   }
   /** Destroys the media transport (peer connections / SFU session) but keeps room membership state. */
   async suspendTransport() {
+    this.stopStatsPolling();
     if (!this.transportActive) return;
     this.transportActive = false;
     await this.transport.destroy();
@@ -946,6 +1088,7 @@ var CallClient = class extends TypedEventEmitter {
       await this.onPeerJoined(remote);
     }
     this.setState("connected");
+    this.startStatsPolling();
     this.clearJoinTimer();
     if (this.joinResolver) {
       this.joinResolver();
@@ -987,6 +1130,8 @@ var CallClient = class extends TypedEventEmitter {
   }
   async onPeerLeft(peerId) {
     await this.transport.handlePeerLeft(peerId);
+    this.latestPeerStats.delete(peerId);
+    this.peerStatsSamples.delete(peerId);
     if (this.participants.delete(peerId)) {
       this.emit("participantLeft", peerId);
     }
@@ -1070,6 +1215,42 @@ var CallClient = class extends TypedEventEmitter {
       this.joinTimer = null;
     }
   }
+  startStatsPolling() {
+    this.stopStatsPolling();
+    if (this.statsIntervalMs <= 0 || typeof this.transport.getStats !== "function") return;
+    this.statsTimer = setInterval(() => {
+      void this.pollPeerStats();
+    }, this.statsIntervalMs);
+  }
+  stopStatsPolling() {
+    if (this.statsTimer) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = null;
+    }
+  }
+  async pollPeerStats() {
+    if (this._state !== "connected" || !this.transportActive || typeof this.transport.getStats !== "function") {
+      return;
+    }
+    const remotes = this.getRemoteParticipants();
+    if (remotes.length === 0) return;
+    const now = Date.now();
+    await Promise.all(
+      remotes.map(async (participant) => {
+        const report = await this.transport.getStats?.(participant.id);
+        if (!report) return;
+        const prev = this.peerStatsSamples.get(participant.id);
+        const { stats, nextState } = computePeerStats(participant, report, prev, now);
+        if (stats.videoFrozen && this.autoRestartIceOnFreeze && now - nextState.lastRestartAt >= FREEZE_RESTART_COOLDOWN_MS && typeof this.transport.restartIce === "function") {
+          nextState.lastRestartAt = now;
+          this.transport.restartIce(participant.id);
+        }
+        this.peerStatsSamples.set(participant.id, nextState);
+        this.latestPeerStats.set(participant.id, stats);
+        this.emit("peerStats", stats);
+      })
+    );
+  }
   clearRejoinTimer() {
     if (this.rejoinTimer) {
       clearTimeout(this.rejoinTimer);
@@ -1077,6 +1258,9 @@ var CallClient = class extends TypedEventEmitter {
     }
   }
   async cleanupRoom() {
+    this.stopStatsPolling();
+    this.latestPeerStats.clear();
+    this.peerStatsSamples.clear();
     this.clearJoinTimer();
     this.clearRejoinTimer();
     this.rejoinPending = false;

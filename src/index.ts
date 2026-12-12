@@ -29,5 +29,8 @@ export type {
   SelectedDevices,
   IceServerConfig,
   SignalMessage,
+  ConnectionPathType,
+  PeerQuality,
+  PeerStats,
   CallClientEvents,
 } from './types';

@@ -78,6 +78,8 @@ High-level orchestrator managing room lifecycle, signaling, media capture, devic
 | `transport` | `MediaTransport` | No | Media transport. Defaults to `new MeshTransport()`. Pass `new SfuTransport(driver)` for SFU rooms. |
 | `mediaAdapter` | `MediaAdapter` | No | Platform WebRTC/MediaDevices bridge. Defaults to `new BrowserMediaAdapter()`. |
 | `iceServers` | `IceServerConfig[]` | No | Fallback STUN/TURN servers. Server-provided `iceServers` override these when present. |
+| `statsIntervalMs` | `number` | No | WebRTC `getStats()` polling interval in ms for `peerStats` events (`0` to disable). Defaults to `2000`. |
+| `autoRestartIceOnFreeze` | `boolean` | No | Automatically triggers `restartIce(peerId)` if a remote peer's video silently freezes. Defaults to `true`. |
 
 #### Properties
 
@@ -97,6 +99,8 @@ High-level orchestrator managing room lifecycle, signaling, media capture, devic
 | `getParticipants(): Participant[]` | Returns all participants (local + remote). |
 | `getRemoteParticipants(): Participant[]` | Returns only remote participants. |
 | `getParticipant(peerId: string): Participant \| undefined` | Looks up a single participant by ID. |
+| `getPeerStats(peerId?: string)` | Returns the latest `PeerStats` (path `direct`/`relay`, RTT, jitter, packet loss %, bitrate, `videoFrozen`, `quality`) for a peer or all peers. |
+| `restartIce(peerId?: string): void` | Manually triggers ICE restart on the underlying transport for a peer or all peers. |
 | `setAudioEnabled(enabled: boolean): boolean` | Enables or disables the local microphone track and broadcasts `media-state`. |
 | `toggleAudio(): boolean` | Toggles microphone mute state and returns the new `audioEnabled` value. |
 | `setVideoEnabled(enabled: boolean): boolean` | Enables or disables the local camera track and broadcasts `media-state`. |
@@ -123,6 +127,7 @@ High-level orchestrator managing room lifecycle, signaling, media capture, devic
 | `trackUnsubscribed` | `{ peerId, kind }` | A remote track ends or is removed. |
 | `devicesChanged` | `CallDeviceInfo[]` | Available media devices change (e.g. headset plugged in). |
 | `selectedDevicesChanged` | `SelectedDevices` | Active mic, camera, or speaker selection changes. |
+| `peerStats` | `PeerStats` | Periodic per-peer WebRTC quality & relay telemetry (`direct`/`relay`, RTT, packet loss, jitter, `videoFrozen`, `quality`). |
 | `error` | `Error` | An asynchronous signaling, media, or transport error occurs. |
 
 ---

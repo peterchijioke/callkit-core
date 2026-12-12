@@ -154,6 +154,31 @@ export type SignalMessage =
       message: string;
     };
 
+export type ConnectionPathType = 'direct' | 'relay' | 'unknown';
+
+export type PeerQuality = 'excellent' | 'good' | 'poor' | 'frozen';
+
+export interface PeerStats {
+  peerId: string;
+  timestamp: number;
+  /** Whether media is flowing direct P2P (`host`/`srflx`) or via a TURN `relay`. */
+  pathType: ConnectionPathType;
+  /** Round-trip time in milliseconds, if reported by the active ICE candidate pair. */
+  rttMs: number | null;
+  /** Inbound jitter in milliseconds (worst of audio/video). */
+  jitterMs: number | null;
+  /** Inbound packet loss percentage (0-100) over the last polling interval. */
+  packetLossPct: number | null;
+  /** Combined inbound audio+video bitrate in kbps over the last polling interval. */
+  inboundBitrateKbps: number | null;
+  /** Total video frames decoded so far for this peer. */
+  framesDecoded: number | null;
+  /** `true` when video is enabled & connected but `framesDecoded` has stalled across intervals. */
+  videoFrozen: boolean;
+  /** Derived overall connection quality rating. */
+  quality: PeerQuality;
+}
+
 export interface CallClientEvents {
   stateChange: (state: CallState) => void;
   participantJoined: (participant: Participant) => void;
@@ -164,5 +189,6 @@ export interface CallClientEvents {
   trackUnsubscribed: (payload: { peerId: string; kind: TrackKind }) => void;
   devicesChanged: (devices: CallDeviceInfo[]) => void;
   selectedDevicesChanged: (devices: SelectedDevices) => void;
+  peerStats: (stats: PeerStats) => void;
   error: (error: Error) => void;
 }
