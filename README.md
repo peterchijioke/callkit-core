@@ -89,7 +89,7 @@ High-level orchestrator managing room lifecycle, signaling, media capture, devic
 
 | Method | Description |
 | --- | --- |
-| `join(options: JoinOptions): Promise<void>` | Captures local media (unless `media: false`), connects signaling, sends `join`, initializes the media transport, and resolves once the server confirms `joined`. |
+| `join(options: JoinOptions): Promise<void>` | Captures local media (unless `media: false`), connects signaling, sends `join`, initializes the media transport, and resolves once the server confirms `joined` (configurable via `joinTimeoutMs`, default `15000`). |
 | `leave(): Promise<void>` | Sends `leave`, closes peer connections / SFU session, stops local tracks, and disconnects signaling. |
 | `destroy(): Promise<void>` | Calls `leave()`, unsubscribes all listeners, and tears down the `MediaController`. |
 | `getParticipants(): Participant[]` | Returns all participants (local + remote). |
@@ -127,16 +127,18 @@ High-level orchestrator managing room lifecycle, signaling, media capture, devic
 
 ### `WebSocketSignalingAdapter`
 
-Built-in WebSocket implementation of `SignalingAdapter` with message queueing, heartbeat ping/pong, and exponential-backoff reconnection.
+Built-in WebSocket implementation of `SignalingAdapter` with bounded message queueing, heartbeat ping/pong with half-open socket detection, concurrent `connect()` deduplication, and exponential-backoff reconnection (with automatic room re-join and participant reconciliation in `CallClient`).
 
 ```ts
 const signaling = new WebSocketSignalingAdapter({
   url: 'wss://signal.example.com/ws',
-  reconnect: true,           // default: true
-  maxReconnectAttempts: 10,  // default: 10
-  reconnectDelayMs: 1000,    // default: 1000
-  maxReconnectDelayMs: 15000,// default: 15000
-  heartbeatIntervalMs: 25000,// default: 25000 (0 to disable)
+  reconnect: true,            // default: true
+  maxReconnectAttempts: 10,   // default: 10
+  reconnectDelayMs: 1000,     // default: 1000
+  maxReconnectDelayMs: 15000, // default: 15000
+  heartbeatIntervalMs: 25000, // default: 25000 (0 to disable)
+  heartbeatTimeoutMs: 55000,  // default: 2 * heartbeatIntervalMs + 5000 (0 to disable)
+  maxQueueSize: 100,          // default: 100
 });
 ```
 
@@ -161,7 +163,7 @@ export class MyCustomSignaling implements SignalingAdapter {
 
 ### Pluggable Transports (`MeshTransport` & `SfuTransport`)
 
-- **`MeshTransport`** (default) — Peer-to-peer mesh using the WebRTC Perfect Negotiation pattern (polite/impolite glare resolution + ICE candidate buffering). Ideal for 1-to-1 and small group calls (~2–6 peers) with zero media server.
+- **`MeshTransport`** (default) — Peer-to-peer mesh using the WebRTC Perfect Negotiation pattern (polite/impolite glare resolution, ICE candidate buffering, and automatic ICE restart on connection failure via `new MeshTransport({ restartIceOnFailure: true })` or manual `transport.restartIce(peerId?)`). Ideal for 1-to-1 and small group calls (~2–6 peers) with zero media server.
 - **`SfuTransport`** — Routes `sfu-signal` protocol frames between your `SignalingAdapter` and any `SfuDriver` (mediasoup-client, LiveKit, Pion, Janus) for large rooms:
 
 ```ts
